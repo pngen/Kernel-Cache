@@ -25,7 +25,7 @@ struct CandidateSnapshot;
 // ---------------------------------------------------------------------------
 // KernelCache::Impl - owns all internal state and coordination.
 // ---------------------------------------------------------------------------
-struct KernelCache::Impl {
+struct KernelCache::Impl : std::enable_shared_from_this<KernelCache::Impl> {
   KernelCacheConfig cfg;
   std::unique_ptr<Clock> clock = std::make_unique<SystemClock>();
 
@@ -38,10 +38,11 @@ struct KernelCache::Impl {
   ArtifactGeneration next_generation{0};
 
   // Build coordination (single-flight). Backend builds never run while this or
-  // mtx_ is held.
+  // mtx_ is held. Whoever needs both takes mtx_ first.
   std::mutex build_mtx_;
   std::condition_variable build_cv_;
   std::unordered_map<KernelCompatibilityKey, std::shared_ptr<internal::BuildFence>> in_flight;
+  std::uint64_t running_builds = 0;
 
   // Backends registered by name.
   std::unordered_map<std::string, std::shared_ptr<KernelBackend>> backends;
@@ -55,7 +56,7 @@ struct KernelCache::Impl {
   Stats stats_;
   EventHistory events_;
 
-  Impl();
+  explicit Impl(std::size_t event_cap);
   ~Impl();
 
   // --- small helpers -------------------------------------------------------
@@ -64,9 +65,17 @@ struct KernelCache::Impl {
   std::shared_ptr<KernelBackend> find_backend(const KernelCompatibilityKey& key) const;
   void insert_index_locked(const std::shared_ptr<internal::ArtifactRecord>& r);
   void remove_index_locked(const std::shared_ptr<internal::ArtifactRecord>& r);
+  // Later builds get a generation above every one that is already in use.
+  void reserve_generation_locked(ArtifactGeneration used) {
+    std::lock_guard<std::mutex> lk(build_mtx_);
+    if (used.value >= next_generation.value && used.value + 1 != 0) next_generation.value = used.value + 1;
+  }
 
   // --- pipeline ------------------------------------------------------------
   Result<KernelLookupResult> lookup_impl(KernelLookupRequest request);
+  bool revalidate(const internal::CandidateSnapshot& candidate, const KernelLookupRequest& request);
+  Result<ValidationDescriptor> validate_record(const std::shared_ptr<internal::ArtifactRecord>& rec,
+                                               const DeviceDescriptor& device);
   Result<KernelLease> acquire_impl(KernelLookupRequest request);
   Result<ArtifactDescriptor> build_impl(KernelLookupRequest request, bool* build_toward);
   std::vector<internal::CandidateSnapshot> collect_candidates(const KernelCompatibilityKey& request) const;
@@ -75,7 +84,9 @@ struct KernelCache::Impl {
   Result<void> promote_to_tier(const std::shared_ptr<internal::ArtifactRecord>& rec,
                                ResidencyTier desired, const DeviceDescriptor& device);
   Result<std::vector<std::uint8_t>> ensure_bytes(const std::shared_ptr<internal::ArtifactRecord>& rec);
-  void evict_to_fit(ResidencyTier tier);
+  void evict_to_fit(ResidencyTier tier, const std::shared_ptr<internal::ArtifactRecord>& keep);
+  bool make_room_locked(std::vector<std::shared_ptr<internal::ArtifactRecord>>& dropped);
+  void drop_records(const std::vector<std::shared_ptr<internal::ArtifactRecord>>& dropped);
   Result<KernelLease> grant_lease(const std::shared_ptr<internal::ArtifactRecord>& rec,
                                   KernelLookupRequest& request);
   void on_lease_release(const std::shared_ptr<internal::ArtifactRecord>& rec,

@@ -6,6 +6,7 @@
 #include "kernelcache/kernelcache.hpp"
 #include "test_util.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -39,6 +40,7 @@ struct Probe {
   bool throw_build = false;     // the next build throws
   bool fail_validate = false;   // validations report failure
   int load_rendezvous = 0;      // loads wait until this many have entered
+  int builds_running = 0, builds_peak = 0;
   int builds_entered = 0, validates_entered = 0, loads_entered = 0, unloads_entered = 0;
   std::size_t validate_size_at_entry = 0, validate_size_at_exit = 0;
   int next_module = 1;
@@ -68,8 +70,10 @@ class ProbeBuilder : public KernelBuilder {
     {
       std::unique_lock<std::mutex> lk(p_.mu);
       ++p_.builds_entered;
+      p_.builds_peak = (std::max)(p_.builds_peak, ++p_.builds_running);
       p_.cv.notify_all();
       p_.cv.wait(lk, [&] { return !p_.hold_build; });
+      --p_.builds_running;
       do_throw = p_.throw_build;
       p_.throw_build = false;
     }
@@ -708,6 +712,279 @@ void scenario_lease_pin_released() {
   CHECK_TRUE(rig.cache->evict(id, false).ok());
 }
 
+// A cache with a store in a folder of its own, removed at the end.
+struct Stored {
+  std::string root;
+  KernelCacheConfig cfg;
+  explicit Stored(const char* tag) : root(tmp_root(tag)) {
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+    cfg.persistence_root = root;
+  }
+  ~Stored() { std::error_code ec; std::filesystem::remove_all(root, ec); }
+};
+
+KernelLookupRequest without_build(KernelLookupRequest r) { r.allow_miss_build = false; return r; }
+
+bool hit(KernelCache& c, const KernelLookupRequest& req) {
+  auto r = c.lookup(req);
+  CHECK_TRUE(r.ok());
+  return r.value().is_hit();
+}
+
+// An invalidated or failed artifact does not come back with the next recovery,
+// and an artifact built after a recovery is a newer one of its own.
+void scenario_invalidated_stays_gone() {
+  Stored st("stays_gone");
+  auto a = probe_req("gone_a", ResidencyTier::HostResident, true);
+  auto b = probe_req("gone_b", ResidencyTier::HostResident, true);
+  auto kept = probe_req("kept", ResidencyTier::HostResident, true);
+  ArtifactId kept_id;
+  std::uint64_t kept_gen = 0;
+  {
+    Rig rig(st.cfg);
+    ArtifactId ida = acquire_release(*rig.cache, a);
+    ArtifactId idb = acquire_release(*rig.cache, b);
+    kept_id = acquire_release(*rig.cache, kept);
+    kept_gen = rig.cache->inspect(kept_id).value().generation.value;
+    CHECK_TRUE(rig.cache->invalidate(by_id(ida)).ok());
+    rig.probe.set([&] { rig.probe.fail_validate = true; });
+    CHECK_FALSE(rig.cache->validate(b, idb).value().all_passed());
+  }
+  Rig rig(st.cfg);
+  auto n = rig.cache->recover();
+  CHECK_TRUE(n.ok());
+  CHECK_EQ(n.value(), 1u);
+  CHECK_FALSE(hit(*rig.cache, a));
+  CHECK_FALSE(hit(*rig.cache, b));
+  CHECK_EQ(acquire_release(*rig.cache, without_build(kept)), kept_id);
+  CHECK_TRUE(rig.cache->invalidate(by_id(kept_id)).ok());
+  auto again = rig.cache->build(kept);
+  CHECK_TRUE(again.ok());
+  CHECK_NE(again.value().id, kept_id);
+  CHECK_TRUE(again.value().generation.value > kept_gen);
+  CHECK_EQ(acquire_release(*rig.cache, without_build(kept)), again.value().id);
+}
+
+// A build that was under way when its key was invalidated is refused, and nobody
+// who asks after the invalidation joins it.
+void scenario_invalidation_during_build() {
+  Rig rig;
+  auto req = probe_req("inval_build", ResidencyTier::HostResident, true);
+  rig.probe.set([&] { rig.probe.hold_build = true; });
+  ErrorCode first = ErrorCode::None;
+  Out second;
+  std::thread t1([&] { auto r = rig.cache->build(req); if (!r.ok()) first = r.error().code(); });
+  rig.probe.wait_until([&] { return rig.probe.builds_entered == 1; });
+  InvalidationRequest ir;
+  ir.target = InvalidationTarget::Operation;
+  ir.operation = "inval_build";
+  CHECK_TRUE(rig.cache->invalidate(ir).ok());
+  std::thread t2([&] { auto r = rig.cache->build(req); second.ok = r.ok(); if (r.ok()) second.id = r.value().id; });
+  rig.probe.wait_until([&] { return rig.probe.builds_entered == 2; });
+  rig.probe.set([&] { rig.probe.hold_build = false; });
+  t1.join();
+  t2.join();
+  CHECK_TRUE(first == ErrorCode::ObsoleteBuildAttempt);
+  CHECK_TRUE(second.ok);
+  CHECK_EQ(rig.cache->snapshot().artifact_count, 1u);
+  CHECK_EQ(acquire_release(*rig.cache, without_build(req)), second.id);
+}
+
+// After a roll only a request and a cache that both accept older artifacts find
+// the ones made before it.
+void scenario_generation_authority() {
+  for (bool cache_requires : {true, false}) {
+    KernelCacheConfig cfg = no_persistence();
+    cfg.compatibility.require_current_generation = cache_requires;
+    Rig rig(cfg);
+    auto req = probe_req("authority", ResidencyTier::HostResident, true);
+    ArtifactId id = acquire_release(*rig.cache, req);
+    auto relaxed = req;
+    relaxed.policy.require_current_generation = false;
+    CHECK_TRUE(hit(*rig.cache, req));
+    CHECK_TRUE(rig.cache->roll_cache_generation().ok());
+    CHECK_FALSE(hit(*rig.cache, req));
+    CHECK_EQ(hit(*rig.cache, relaxed), !cache_requires);
+    CHECK_NE(acquire_release(*rig.cache, req), id);
+    CHECK_TRUE(hit(*rig.cache, req));
+  }
+}
+
+// What the keys leave open is checked at runtime before it counts as a hit.
+void scenario_runtime_validation() {
+  Rig rig;
+  auto req = probe_req("runtime_check", ResidencyTier::HostResident, true);
+  ArtifactId id = acquire_release(*rig.cache, req);
+  auto other = without_build(req);
+  other.key.compiler_version_minor = 7;   // the keys compare the major version only
+  other.key.finalize();
+  CHECK_FALSE(hit(*rig.cache, other));
+  other.policy.allow_runtime_validation = true;
+  const int before = rig.probe.validates_entered;
+  CHECK_TRUE(hit(*rig.cache, other));
+  CHECK_TRUE(rig.probe.validates_entered > before);
+  rig.probe.set([&] { rig.probe.fail_validate = true; });
+  CHECK_FALSE(hit(*rig.cache, other));
+  CHECK_TRUE(hit(*rig.cache, req));   // still good for its own key
+  // force_validate asks for the check of an exact match too.
+  auto forced = without_build(req);
+  forced.force_validate = true;
+  CHECK_FALSE(hit(*rig.cache, forced));
+  CHECK_FALSE(rig.cache->load(id).ok());
+}
+
+// Code for another operation, launch contract, revision or fixed shape is never
+// compatible, whatever the policy allows.
+void scenario_compatibility_limits() {
+  CompatibilityPolicy all;
+  all.allow_runtime_validation = all.allow_dynamic_shape_constraints = true;
+  const KernelCompatibilityKey base = probe_key("limits");
+  auto accepted = [&](const std::function<void(KernelCompatibilityKey&)>& change_candidate,
+                      const std::function<void(KernelCompatibilityKey&)>& change_request = [](KernelCompatibilityKey&) {}) {
+    KernelCompatibilityKey c = base, r = base;
+    change_candidate(c);
+    change_request(r);
+    return evaluate_compatibility(r, c, all).is_compatible();
+  };
+  CHECK_FALSE(accepted([](auto& k) { k.operation = "other"; }));
+  CHECK_FALSE(accepted([](auto& k) { k.artifact_format = "other"; }));
+  CHECK_FALSE(accepted([](auto& k) { k.launch_abi = "other"; }));
+  CHECK_FALSE(accepted([](auto& k) { k.block_x = 64; }));
+  CHECK_FALSE(accepted([](auto& k) { k.shared_mem_bytes = 4096; }));
+  CHECK_FALSE(accepted([](auto& k) { k.model_revision = "2"; }));
+  CHECK_FALSE(accepted([](auto& k) { k.operator_revision = "2"; }));
+  CHECK_FALSE(accepted([](auto& k) { k.quantization_bits = 8; }));
+  auto dynamic = [](KernelCompatibilityKey& k) { k.symbolic_shape_constraints = {"n%64==0"}; };
+  auto dynamic_512 = [](KernelCompatibilityKey& k) { k.symbolic_shape_constraints = {"n%64==0"}; k.shape = {512}; };
+  CHECK_TRUE(accepted(dynamic, dynamic_512));
+  CHECK_FALSE(accepted([](auto&) {}, dynamic_512));   // built for one shape only
+}
+
+// A canonical key of another format version is refused.
+void scenario_key_version() {
+  const KernelCompatibilityKey k = probe_key("key_version");
+  std::vector<std::uint8_t> bytes(k.canonical_bytes().begin(), k.canonical_bytes().end());
+  CHECK_TRUE(KernelCompatibilityKey::from_canonical(bytes).ok());
+  ++bytes[1];
+  CHECK_FALSE(KernelCompatibilityKey::from_canonical(bytes).ok());
+}
+
+// max_artifacts holds: the oldest unused artifact goes, a leased one stays.
+void scenario_max_artifacts() {
+  KernelCacheConfig cfg = no_persistence();
+  cfg.max_artifacts = 2;
+  Rig rig(cfg);
+  auto la = rig.cache->acquire(probe_req("cap_a", ResidencyTier::DeviceResident, true));
+  auto lb = rig.cache->acquire(probe_req("cap_b", ResidencyTier::DeviceResident, true));
+  CHECK_TRUE(la.ok() && lb.ok());
+  auto c = probe_req("cap_c", ResidencyTier::DeviceResident, true);
+  CHECK_ERRCODE(rig.cache->acquire(c), ErrorCode::ResidencyExceeded);
+  lb.value().release();
+  (void)acquire_release(*rig.cache, c);
+  CHECK_EQ(rig.cache->snapshot().artifact_count, 2u);
+  CHECK_TRUE(hit(*rig.cache, probe_req("cap_a", ResidencyTier::HostResident, false)));
+  CHECK_FALSE(hit(*rig.cache, probe_req("cap_b", ResidencyTier::HostResident, false)));
+  CHECK_EQ(rig.probe.live_modules.size(), 2u);
+  la.value().release();
+}
+
+// At most max_build_concurrency builds run at the same time.
+void scenario_build_concurrency() {
+  KernelCacheConfig cfg = no_persistence();
+  cfg.max_build_concurrency = 2;
+  Rig rig(cfg);
+  rig.probe.set([&] { rig.probe.hold_build = true; });
+  std::atomic<int> built{0};
+  std::vector<std::thread> threads;
+  for (int i = 0; i < 6; ++i)
+    threads.emplace_back([&, i] {
+      if (rig.cache->build(probe_req("slot_" + std::to_string(i), ResidencyTier::HostResident, true)).ok()) ++built;
+    });
+  rig.probe.wait_until([&] { return rig.probe.builds_entered == 2; });
+  rig.probe.set([&] { rig.probe.hold_build = false; });
+  for (auto& t : threads) t.join();
+  CHECK_EQ(built.load(), 6);
+  CHECK_TRUE(rig.probe.builds_peak <= 2);
+}
+
+// The budgets make room for the artifact that was just asked for.
+void scenario_budget_keeps_newest() {
+  Stored st("budget");
+  st.cfg.residency.device_budget_bytes = 1500;   // the probe reports 1000 bytes per module
+  st.cfg.residency.host_budget_bytes = 250;      // three of the artifacts of the probe
+  Rig rig(st.cfg);
+  for (int i = 0; i < 4; ++i) {
+    auto l = rig.cache->acquire(probe_req("room_" + std::to_string(i), ResidencyTier::HostResident, true));
+    CHECK_TRUE(l.ok());
+    CHECK_EQ(l.value().residency(), ResidencyTier::HostResident);
+    l.value().release();
+  }
+  CHECK_TRUE(rig.cache->snapshot().host_resident_bytes <= 250);
+  for (int i = 0; i < 4; ++i) {
+    auto l = rig.cache->acquire(probe_req("room_" + std::to_string(i), ResidencyTier::DeviceResident, false));
+    CHECK_TRUE(l.ok());
+    CHECK_EQ(l.value().residency(), ResidencyTier::DeviceResident);
+    CHECK_TRUE(l.value().native_handle() != nullptr);
+    l.value().release();
+  }
+  CHECK_EQ(rig.probe.live_modules.size(), 1u);
+  CHECK_EQ(rig.probe.builds_entered, 4);
+}
+
+// A stored copy that is damaged after the recovery is a miss: refused without
+// allow_miss_build, built again with it.
+void scenario_damaged_store_rebuilds() {
+  Stored st("damaged");
+  auto a = probe_req("damaged_a", ResidencyTier::HostResident, true);
+  auto b = probe_req("damaged_b", ResidencyTier::HostResident, true);
+  { Rig rig(st.cfg); (void)acquire_release(*rig.cache, a); (void)acquire_release(*rig.cache, b); }
+  Rig rig(st.cfg);
+  CHECK_EQ(rig.cache->recover().value(), 2u);
+  // With the copy in memory gone, the stored one is the only one.
+  for (const auto& req : {a, b}) CHECK_TRUE(rig.cache->evict(acquire_release(*rig.cache, without_build(req)), false).ok());
+  for (auto& e : std::filesystem::directory_iterator(st.root + "/artifacts")) {
+    if (e.path().extension() != ".blob") continue;
+    std::fstream f(e.path(), std::ios::in | std::ios::out | std::ios::binary);
+    f.put('X');
+  }
+  CHECK_FALSE(rig.cache->acquire(without_build(a)).ok());
+  CHECK_FALSE(hit(*rig.cache, a));
+  ArtifactId ida = acquire_release(*rig.cache, a);
+  ArtifactId idb = acquire_release(*rig.cache, b);
+  CHECK_EQ(rig.probe.builds_entered, 2);
+  CHECK_EQ(acquire_release(*rig.cache, without_build(a)), ida);
+  CHECK_EQ(acquire_release(*rig.cache, without_build(b)), idb);
+}
+
+// A lease may be used and released after the cache object is gone; every module
+// is unloaded in the end.
+void scenario_lease_outlives_cache() {
+  Rig rig;
+  (void)acquire_release(*rig.cache, probe_req("outlive_a", ResidencyTier::DeviceResident, true));
+  auto l = rig.cache->acquire(probe_req("outlive_b", ResidencyTier::DeviceResident, true));
+  CHECK_TRUE(l.ok());
+  rig.cache.reset();
+  CHECK_EQ(l.value().residency(), ResidencyTier::DeviceResident);
+  CHECK_TRUE(l.value().native_handle() != nullptr);
+  l.value().release();
+  CHECK_TRUE(rig.probe.live_modules.empty());
+  CHECK_EQ(rig.probe.unloads_entered, 2);
+}
+
+// Among artifacts of the same key the newest one is used.
+void scenario_newest_generation() {
+  Rig rig;
+  auto req = probe_req("newest", ResidencyTier::HostResident, true);
+  ArtifactId last;
+  for (int i = 0; i < 8; ++i) {
+    auto b = rig.cache->build(req);
+    CHECK_TRUE(b.ok());
+    last = b.value().id;
+    CHECK_EQ(acquire_release(*rig.cache, without_build(req)), last);
+  }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -730,6 +1007,18 @@ int main(int argc, char** argv) {
     {"invalidation_retires_modules", scenario_invalidation_retires_modules},
     {"invalid_key_identity", scenario_invalid_key_identity},
     {"lease_pin_released", scenario_lease_pin_released},
+    {"invalidated_stays_gone", scenario_invalidated_stays_gone},
+    {"invalidation_during_build", scenario_invalidation_during_build},
+    {"generation_authority", scenario_generation_authority},
+    {"runtime_validation", scenario_runtime_validation},
+    {"compatibility_limits", scenario_compatibility_limits},
+    {"key_version", scenario_key_version},
+    {"max_artifacts", scenario_max_artifacts},
+    {"build_concurrency", scenario_build_concurrency},
+    {"budget_keeps_newest", scenario_budget_keeps_newest},
+    {"damaged_store_rebuilds", scenario_damaged_store_rebuilds},
+    {"lease_outlives_cache", scenario_lease_outlives_cache},
+    {"newest_generation", scenario_newest_generation},
   };
   int ran = 0;
   for (const auto& s : all) {

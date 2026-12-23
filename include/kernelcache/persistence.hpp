@@ -2,6 +2,7 @@
 #pragma once
 
 #include <cstdint>
+#include <mutex>
 #include <string>
 #include <vector>
 #include <optional>
@@ -61,6 +62,7 @@ class FilePersistenceStore final : public PersistenceStore {
  private:
   std::string root_;
   std::string meta_dir_, blob_dir_;
+  std::mutex mtx_;   // recovery clears the temp files, so it never runs beside a write
 };
 
 }  // namespace kernelcache

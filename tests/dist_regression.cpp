@@ -81,10 +81,10 @@ struct Cluster {
   }
 };
 
-void start_coordinator(Cluster& cl, const char* tag) {
+void start_coordinator(Cluster& cl, const char* tag, bool keep_root = false) {
   cl.root = tmp_root(tag);
   std::error_code ec;
-  std::filesystem::remove_all(cl.root, ec);
+  if (!keep_root) std::filesystem::remove_all(cl.root, ec);
   for (;;) {
     cl.port = pick_port();
     cl.coord = spawn(dist_dir() + "/kc_coordinator.exe", {std::to_string(cl.port), cl.root});
@@ -272,6 +272,120 @@ void scenario_concurrent_clients() {
   ctl.close();
 }
 
+// A worker inside this test: it registers, then answers as the scenario says.
+void fake_worker(dist::TcpConnection& conn, std::uint16_t port, std::uint64_t id, WorkerBootId boot) {
+  CHECK_TRUE(conn.connect("127.0.0.1", port));
+  CHECK_TRUE(conn.write_frame(static_cast<std::uint16_t>(DistMsgType::Register_W), encode_register(WorkerId(id), boot, CacheGeneration(1))));
+  std::uint16_t t = 0;
+  std::vector<std::uint8_t> p;
+  CHECK_TRUE(conn.read_frame(t, p));
+  CHECK_TRUE(t == static_cast<std::uint16_t>(DistMsgType::RegisterAck_C));
+}
+
+void wait_listed(dist::TcpConnection& conn, std::uint64_t boot_hi, bool want) {
+  while (listed(query_workers(conn), boot_hi) != want) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+}
+
+// A worker whose answer is malformed, or belongs to another request, builds
+// nothing: the client is told, the worker is dropped, and nothing is remembered.
+void scenario_bad_build_answer() {
+  Cluster cl;
+  start_coordinator(cl, "badanswer");
+  dist::TcpConnection conn;
+  CHECK_TRUE(conn.connect("127.0.0.1", cl.port));
+  for (int kind = 0; kind < 2; ++kind) {
+    const std::uint64_t boot = 0x8800u + static_cast<std::uint64_t>(kind);
+    dist::TcpConnection worker;
+    fake_worker(worker, cl.port, 9, WorkerBootId{StrongId128(boot, 1)});
+    wait_listed(conn, boot, true);
+    std::thread answer([&] {
+      std::uint16_t t = 0;
+      std::vector<std::uint8_t> p;
+      if (!worker.read_frame(t, p)) return;
+      auto reply = encode_build_response(RequestId(99, 99), ArtifactId(5, 5), ArtifactGeneration(1), 0, "");
+      if (kind == 0) reply.resize(3);
+      (void)worker.write_frame(static_cast<std::uint16_t>(DistMsgType::BuildResp), reply);
+    });
+    auto key = make_key("bad_answer_" + std::to_string(kind), 128);
+    auto auth = make_auth(1, 1, boot, 1);
+    CHECK_EQ(lookup(conn, auth, RequestId(10, 1), key), 0x0B);
+    CHECK_EQ(lookup(conn, auth, RequestId(10, 2), key), 0x0F);
+    answer.join();
+    wait_listed(conn, boot, false);
+    CHECK_EQ(lookup(conn, auth, RequestId(10, 3), key), 0x0B);
+    worker.close();
+  }
+  conn.close();
+}
+
+// A client that names no worker gets one, and what a replaced worker had built
+// is not offered any more.
+void scenario_unnamed_and_replaced_worker() {
+  Cluster cl;
+  start_coordinator(cl, "replaced");
+  HANDLE w = start_worker(cl, 1, 0xA001, 1);
+  dist::TcpConnection conn;
+  CHECK_TRUE(conn.connect("127.0.0.1", cl.port));
+  wait_registered(conn, w, 0xA001);
+  auto auth = make_auth(1, 1, 0, 0);
+  auto key = make_key("unnamed_add", 128);
+  CHECK_EQ(lookup(conn, auth, RequestId(11, 1), key), 0x0B);
+  CHECK_EQ(lookup(conn, auth, RequestId(11, 2), key), 0x00);
+  TerminateProcess(w, 0);
+  WaitForSingleObject(w, INFINITE);
+  HANDLE w2 = start_worker(cl, 1, 0xA002, 2);
+  wait_registered(conn, w2, 0xA002);
+  CHECK_EQ(lookup(conn, auth, RequestId(11, 3), key), 0x0B);
+  CHECK_EQ(lookup(conn, auth, RequestId(11, 4), key), 0x00);
+  conn.close();
+}
+
+// The port belongs to one coordinator, and a coordinator serves what is in its
+// cache folder without a worker.
+void scenario_port_and_cache_root() {
+  const std::string root = tmp_root("cacheroot");
+  std::error_code ec;
+  std::filesystem::remove_all(root, ec);
+  auto key = make_key("stored_add", 128);
+  {
+    KernelCacheConfig cfg;
+    cfg.persistence_root = root;
+    KernelCache cache(cfg);
+    CHECK_TRUE(cache.use_builtin_backends().ok());
+    KernelLookupRequest req;
+    req.key = key;
+    req.device.vendor = DeviceVendor::CPU;
+    req.allow_miss_build = true;
+    CHECK_TRUE(cache.build(req).ok());
+  }
+  Cluster cl;
+  start_coordinator(cl, "cacheroot", true);
+  HANDLE other = spawn(dist_dir() + "/kc_coordinator.exe", {std::to_string(cl.port), cl.root});
+  CHECK_TRUE(other != nullptr);
+  WaitForSingleObject(other, INFINITE);
+  DWORD code = 0;
+  CHECK_TRUE(GetExitCodeProcess(other, &code) != 0);
+  CloseHandle(other);
+  CHECK_EQ(code, 3u);
+  dist::TcpConnection conn;
+  CHECK_TRUE(conn.connect("127.0.0.1", cl.port));
+  CHECK_EQ(lookup(conn, make_auth(1, 1, 0, 0), RequestId(12, 1), key), 0x00);
+  conn.close();
+}
+
+// A silent peer ends a read when the time given for it is over.
+void scenario_silent_peer() {
+  Cluster cl;
+  start_coordinator(cl, "silent");
+  dist::TcpConnection conn;
+  CHECK_TRUE(conn.connect("127.0.0.1", cl.port));
+  conn.set_timeout_ms(200);
+  std::uint16_t t = 0;
+  std::vector<std::uint8_t> p;
+  CHECK_FALSE(conn.read_frame(t, p));
+  conn.close();
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -281,6 +395,10 @@ int main(int argc, char** argv) {
     {"epoch_monotonic", scenario_epoch_monotonic},
     {"malformed_roll", scenario_malformed_roll},
     {"concurrent_clients", scenario_concurrent_clients},
+    {"bad_build_answer", scenario_bad_build_answer},
+    {"unnamed_and_replaced_worker", scenario_unnamed_and_replaced_worker},
+    {"port_and_cache_root", scenario_port_and_cache_root},
+    {"silent_peer", scenario_silent_peer},
   };
   int ran = 0;
   for (const auto& s : all) {

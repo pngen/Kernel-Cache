@@ -32,6 +32,14 @@ std::uint64_t now_ns() {
   auto t = std::chrono::steady_clock::now().time_since_epoch();
   return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(t).count());
 }
+// Whichever of the cache and the request is stricter decides.
+CompatibilityPolicy with_requirements_of(const CompatibilityPolicy& cache, CompatibilityPolicy p) {
+  p.require_current_generation = p.require_current_generation || cache.require_current_generation;
+  p.require_exact_abi = p.require_exact_abi || cache.require_exact_abi;
+  p.require_exact_datatype = p.require_exact_datatype || cache.require_exact_datatype;
+  p.require_exact_alignment = p.require_exact_alignment || cache.require_exact_alignment;
+  return p;
+}
 // Detach a record's loaded device module so that exactly one caller unloads it,
 // outside the master lock. The caller holds mtx_.
 LoadedModuleHandle take_device_state(ArtifactRecord& r) {
@@ -47,8 +55,51 @@ LoadedModuleHandle take_device_state(ArtifactRecord& r) {
 // ---------------------------------------------------------------------------
 // Impl lifecycle
 // ---------------------------------------------------------------------------
-KernelCache::Impl::Impl() : events_(4096) {}
-KernelCache::Impl::~Impl() = default;
+KernelCache::Impl::Impl(std::size_t event_cap) : events_(event_cap) {}
+KernelCache::Impl::~Impl() {
+  // Nobody holds a lease any more: give the loaded modules back to their backend.
+  for (auto& [id, rec] : by_id) {
+    if (!rec->native_handle) continue;
+    auto be = find_backend(rec->key);
+    try { if (be && be->loader) (void)be->loader->unload(std::move(rec->native_handle)); } catch (...) {}
+  }
+}
+
+// Make place for one more artifact: poisoned records go first, then the ones not
+// used for the longest time. Leased and pinned ones stay. The caller holds mtx_
+// and passes `dropped` to drop_records() after it released the lock.
+bool KernelCache::Impl::make_room_locked(std::vector<std::shared_ptr<ArtifactRecord>>& dropped) {
+  while (by_id.size() >= cfg.max_artifacts) {
+    std::shared_ptr<ArtifactRecord> victim;
+    bool victim_dead = false;
+    for (auto& [id, rec] : by_id) {
+      if (rec->lease_count > 0 || rec->pin_count > 0) continue;
+      const bool dead = rec->invalidated_ || rec->corrupt_ || is_poisoned(rec->state);
+      if (!dead && !kernelcache::is_eligible(rec->state)) continue;   // an eviction is working on it
+      if (!victim || (dead && !victim_dead) ||
+          (dead == victim_dead && rec->last_access_ns < victim->last_access_ns)) { victim = rec; victim_dead = dead; }
+    }
+    if (!victim) return false;
+    remove_index_locked(victim);
+    victim->invalidated_ = true;   // a promotion under way must not install its module
+    victim->state = ArtifactState::Retired;
+    dropped.push_back(std::move(victim));
+  }
+  return true;
+}
+
+void KernelCache::Impl::drop_records(const std::vector<std::shared_ptr<ArtifactRecord>>& dropped) {
+  for (auto& rec : dropped) {
+    LoadedModuleHandle module;
+    { std::lock_guard<std::shared_mutex> lk(mtx_); module = take_device_state(*rec); }
+    if (module) {
+      auto be = find_backend(rec->key);
+      if (be && be->loader) (void)be->loader->unload(module);
+    }
+    if (rec->persistent && persistence_open && persistence) (void)persistence->remove(rec->id);
+    record_event("drop", "id=" + rec->id.str() + " (max_artifacts)");
+  }
+}
 
 void KernelCache::Impl::record_event(std::string type, std::string message) {
   Event e; e.time_ns = clock->now_ns(); e.type = std::move(type); e.message = std::move(message);
@@ -129,6 +180,7 @@ std::vector<CandidateSnapshot> KernelCache::Impl::collect_candidates(const Kerne
     c.corrupt = r->corrupt_;
     c.operation = r->operation;
     c.backend = r->backend;
+    c.cache_gen = r->cache_generation;
     out.push_back(std::move(c));
   };
   // Exact-first: artifacts indexed by the exact canonical key digest.
@@ -158,20 +210,36 @@ Result<KernelLookupResult> KernelCache::Impl::lookup_impl(KernelLookupRequest re
   if (!request.key.finalized()) return Result<KernelLookupResult>(ErrorCode::InvalidArgument, "key not finalizable");
   if (request.namespace_.empty()) request.namespace_ = cfg.namespace_;
 
+  request.policy = with_requirements_of(cfg.compatibility, request.policy);
+  CacheGeneration authority;
+  { std::shared_lock<std::shared_mutex> lk(mtx_); authority = cache_generation; }
   auto candidates = collect_candidates(request.key);
   // Evaluate compatibility outside the lock.
   std::vector<CandidateSnapshot> compatible;
   for (auto& c : candidates) {
     if (c.invalidated || c.corrupt || !c.validated) continue;
     if (!kernelcache::is_eligible(c.state)) continue;
+    if (request.policy.require_current_generation && c.cache_gen.value != authority.value) continue;
     c.decision = evaluate_compatibility(request.key, c.key, request.policy);
     if (c.decision.is_compatible()) compatible.push_back(c);
   }
-  // Pick the best (smallest distance = most exact).
-  auto best = std::min_element(compatible.begin(), compatible.end(),
-      [](const CandidateSnapshot& a, const CandidateSnapshot& b) {
-        return compatibility_distance(a.decision) < compatibility_distance(b.decision);
-      });
+  // Pick the best (smallest distance = most exact; among equals the newest).
+  auto pick = [&] {
+    return std::min_element(compatible.begin(), compatible.end(),
+        [](const CandidateSnapshot& a, const CandidateSnapshot& b) {
+          const int da = compatibility_distance(a.decision), db = compatibility_distance(b.decision);
+          return da != db ? da < db : a.gen.value > b.gen.value;
+        });
+  };
+  auto best = pick();
+  // What the decision leaves to the runtime, or the request asks for, is
+  // validated here: a candidate that does not pass is not a hit.
+  while (best != compatible.end() &&
+         (request.force_validate || best->decision.reason == CompatibilityReason::CompatibleWithRuntimeValidation) &&
+         !revalidate(*best, request)) {
+    compatible.erase(best);
+    best = pick();
+  }
   result.lookup_ns = now_ns() - t0;
 
   if (best == compatible.end()) {
@@ -215,6 +283,22 @@ Result<KernelLookupResult> KernelCache::Impl::lookup_impl(KernelLookupRequest re
   record_event("lookup", std::string("hit ") + lookup_outcome_name(kind) + " op=" + request.key.operation);
   return result;
 }
+
+bool KernelCache::Impl::revalidate(const CandidateSnapshot& candidate, const KernelLookupRequest& request) {
+  if (candidate.decision.reason != CompatibilityReason::CompatibleWithRuntimeValidation) {
+    auto v = validate_record(candidate.rec, request.device);
+    return v.ok() && v.value().all_passed();
+  }
+  // The keys differ: the artifact has to pass as what the request asks for. If it
+  // does not, it is still good for its own key.
+  auto be = find_backend(candidate.key);
+  if (!be || !be->validator) return false;
+  auto bytes = ensure_bytes(candidate.rec);
+  if (!bytes) return false;
+  auto v = be->validator->validate(request.key, bytes.value(), request.device);
+  return v.ok() && v.value().all_passed();
+}
+
 // ---------------------------------------------------------------------------
 // Single-flight build. Exactly one owner compiles; waiters observe the shared
 // future. The backend build/validate runs outside every cache lock.
@@ -240,6 +324,8 @@ Result<ArtifactDescriptor> KernelCache::Impl::build_impl(KernelLookupRequest req
       fence->attempt = attempt;
       fence->build_generation = target_gen;
       fence->started_ns = now_ns();
+      fence->cache_generation = cache_generation;
+      fence->tenant = request.namespace_;
       fence->future = fence->promise.get_future().share();
       in_flight.emplace(request.key, fence);
       bump([&](Stats& s){ ++s.active_builds; ++s.builds; });
@@ -253,15 +339,41 @@ Result<ArtifactDescriptor> KernelCache::Impl::build_impl(KernelLookupRequest req
     // the key would wait on it forever.
     internal::BuildFence::Outcome outc;
     bool new_record = false;
+    std::vector<std::shared_ptr<ArtifactRecord>> dropped;
     try {
-      outc = run_build(request, target_gen, attempt);
+      // At most max_build_concurrency backend builds run at the same time.
+      struct Slot {
+        Impl& im;
+        explicit Slot(Impl& i) : im(i) {
+          std::unique_lock<std::mutex> lk(im.build_mtx_);
+          im.build_cv_.wait(lk, [&] { return im.running_builds < std::max<std::uint64_t>(1, im.cfg.max_build_concurrency); });
+          ++im.running_builds;
+        }
+        ~Slot() {
+          { std::lock_guard<std::mutex> lk(im.build_mtx_); --im.running_builds; }
+          im.build_cv_.notify_one();
+        }
+      };
+      { Slot slot(*this); outc = run_build(request, target_gen, attempt); }
       if (outc.succeeded) {
         std::lock_guard<std::shared_mutex> lk(mtx_);
-        if (!by_id.count(outc.id)) {
-          auto rec = make_record(outc.desc, outc.bytes);
-          rec->desc = outc.desc;
-          insert_index_locked(rec);
-          new_record = true;
+        if (fence->invalidated) {
+          outc.succeeded = false;
+          outc.error_code = ErrorCode::ObsoleteBuildAttempt;
+          outc.error = "invalidated while it was built";
+          bump([&](Stats& s){ ++s.stale_generation_rejections; });
+        } else if (!by_id.count(outc.id)) {
+          if (make_room_locked(dropped)) {
+            auto rec = make_record(outc.desc, outc.bytes);
+            rec->desc = outc.desc;
+            rec->cache_generation = fence->cache_generation;
+            insert_index_locked(rec);
+            new_record = true;
+          } else {
+            outc.succeeded = false;
+            outc.error_code = ErrorCode::ResidencyExceeded;
+            outc.error = "max_artifacts reached and every artifact is leased or pinned";
+          }
         }
       }
     } catch (const std::exception& e) {
@@ -280,6 +392,7 @@ Result<ArtifactDescriptor> KernelCache::Impl::build_impl(KernelLookupRequest req
       auto it2 = in_flight.find(request.key);
       if (it2 != in_flight.end() && it2->second == fence) in_flight.erase(it2);
     }
+    drop_records(dropped);
     if (is_owner) *is_owner = true;
     if (!outc.succeeded) {
       bump([&](Stats& s){ ++s.failed_builds; });
@@ -302,14 +415,20 @@ Result<ArtifactDescriptor> KernelCache::Impl::build_impl(KernelLookupRequest req
       sa.stored_ns = now_ns();
       auto pr = persistence->put(sa);
       if (pr) {
-        std::lock_guard<std::shared_mutex> lk(mtx_);
-        auto rit = by_id.find(outc.id);
-        // Released waiters may already have promoted the record; persisting
-        // must not demote that residency.
-        if (rit != by_id.end()) {
-          rit->second->persistent = true;
-          if (rit->second->tier < ResidencyTier::PersistentStorage) rit->second->tier = ResidencyTier::PersistentStorage;
+        bool gone = false;
+        {
+          std::lock_guard<std::shared_mutex> lk(mtx_);
+          auto rit = by_id.find(outc.id);
+          // Released waiters may already have promoted the record; persisting
+          // must not demote that residency.
+          gone = rit == by_id.end() || rit->second->invalidated_ || rit->second->corrupt_;
+          if (!gone) {
+            rit->second->persistent = true;
+            if (rit->second->tier < ResidencyTier::PersistentStorage) rit->second->tier = ResidencyTier::PersistentStorage;
+          }
         }
+        // Invalidated while it was written: it must not come back with a restart.
+        if (gone) (void)persistence->remove(outc.id);
         bump([&](Stats& s){ s.bytes_persisted += sa.bytes.size(); });
       } else {
         record_event("persist", "failed " + pr.error().message());
@@ -342,8 +461,11 @@ Result<KernelLease> KernelCache::Impl::acquire_impl(KernelLookupRequest request)
     }();
     if (!rec) return Result<KernelLease>(ErrorCode::NotFound, "artifact vanished");
     auto pr = promote_to_tier(rec, request.desired_tier, request.device);
-    if (!pr) return Result<KernelLease>(pr.error().code(), pr.error().message());
-    return grant_lease(rec, request);
+    if (pr) return grant_lease(rec, request);
+    // An artifact whose stored copy turned out to be corrupt is a miss.
+    bool corrupt;
+    { std::shared_lock<std::shared_mutex> lk(mtx_); corrupt = rec->corrupt_; }
+    if (!corrupt || !request.allow_miss_build) return Result<KernelLease>(pr.error().code(), pr.error().message());
   }
   // Miss.
   if (request.allow_miss_build) {
@@ -397,8 +519,38 @@ Result<std::vector<InvalidationOutcome>> KernelCache::Impl::invalidate_impl(cons
   std::vector<InvalidationOutcome> outcomes;
   std::vector<ArtifactId> target_ids;
   std::vector<std::pair<std::shared_ptr<ArtifactRecord>, LoadedModuleHandle>> retired_modules;
+  std::vector<ArtifactId> stored;
   {
     std::lock_guard<std::shared_mutex> lk(mtx_);
+    {
+      // A build under way for a matching key started before this invalidation: its
+      // result is refused, and later requests start a build of their own.
+      std::lock_guard<std::mutex> blk(build_mtx_);
+      for (auto it = in_flight.begin(); it != in_flight.end();) {
+        const KernelCompatibilityKey& k = it->first;
+        bool match = false;
+        switch (req.target) {
+          case InvalidationTarget::ArtifactId: break;
+          case InvalidationTarget::KernelId: {
+            const Sha256Digest& d = k.digest();
+            std::uint64_t hi = 0, lo = 0;
+            for (int i = 0; i < 8; ++i) { hi = (hi << 8) | d[i]; lo = (lo << 8) | d[8 + i]; }
+            match = KernelId(hi, lo) == KernelId(req.kernel_hi.value_or(0), req.kernel_lo.value_or(0));
+            break;
+          }
+          case InvalidationTarget::CompatibilityKey: match = req.key && k == *req.key; break;
+          case InvalidationTarget::Operation: match = !req.operation.empty() && k.operation == req.operation; break;
+          case InvalidationTarget::Architecture: match = !req.architecture.empty() && k.arch == req.architecture; break;
+          case InvalidationTarget::CompilerGeneration: match = !req.compiler_generation.empty() && k.compiler_name == req.compiler_generation; break;
+          case InvalidationTarget::RuntimeGeneration: match = !req.runtime_generation.empty() && k.runtime_backend == req.runtime_generation; break;
+          case InvalidationTarget::ModelRevision: match = !req.model_revision.empty() && k.model_revision == req.model_revision; break;
+          case InvalidationTarget::OperatorRevision: match = !req.operator_revision.empty() && k.operator_revision == req.operator_revision; break;
+          case InvalidationTarget::Namespace: match = !req.namespace_.empty() && it->second->tenant == req.namespace_; break;
+          case InvalidationTarget::All: match = true; break;
+        }
+        if (match) { it->second->invalidated = true; it = in_flight.erase(it); } else ++it;
+      }
+    }
     for (auto& [id, rec] : by_id) {
       bool match = false;
       switch (req.target) {
@@ -454,6 +606,7 @@ Result<std::vector<InvalidationOutcome>> KernelCache::Impl::invalidate_impl(cons
       // on_lease_release retires the record. Without leases the safe point is
       // now: retire the loaded device state.
       if (rec->lease_count == 0 && rec->native_handle) retired_modules.emplace_back(rec, take_device_state(*rec));
+      if (rec->persistent) { stored.push_back(id); rec->persistent = false; }
       InvalidationOutcome o; o.target = req.target; o.applied = true; o.hard = req.hard;
       o.affected_ids.push_back(id); o.affected = 1;
       o.message = "invalidated (lease_count=" + std::to_string(rec->lease_count) + ")";
@@ -465,7 +618,13 @@ Result<std::vector<InvalidationOutcome>> KernelCache::Impl::invalidate_impl(cons
     auto ld = find_backend(r->key);
     if (ld && ld->loader) (void)ld->loader->unload(h);
   }
+  // The stored copies go as well, or the next recovery would bring them back.
+  std::string kept;
+  if (persistence_open && persistence)
+    for (auto& id : stored) if (auto r = persistence->remove(id); !r) kept += " " + id.str();
   record_event("invalidate", "by=" + std::string(invalidation_target_name(req.target)) + " count=" + std::to_string(target_ids.size()));
+  if (!kept.empty())
+    return Result<std::vector<InvalidationOutcome>>(ErrorCode::IoError, "invalidated, but the stored copy could not be removed:" + kept);
   return outcomes;
 }
 
@@ -600,8 +759,8 @@ Snapshot KernelCache::Impl::snapshot_impl() const {
 Explain KernelCache::Impl::explain_impl(const ArtifactId& id) const {
   Explain ex; ex.ok = true;
   std::shared_ptr<ArtifactRecord> rec;
+  std::shared_lock<std::shared_mutex> lk(mtx_);
   {
-    std::shared_lock<std::shared_mutex> lk(mtx_);
     auto it = by_id.find(id);
     if (it == by_id.end()) { ex.ok = false; ex.text = "artifact not found: " + id.str(); ex.json = "{\"ok\":false}"; return ex; }
     rec = it->second;
@@ -632,7 +791,8 @@ Explain KernelCache::Impl::explain_impl(const ArtifactId& id) const {
 // ---------------------------------------------------------------------------
 // Public KernelCache facade
 // ---------------------------------------------------------------------------
-KernelCache::KernelCache(KernelCacheConfig config) : impl_(std::make_unique<Impl>()) {
+KernelCache::KernelCache(KernelCacheConfig config)
+    : impl_(std::make_shared<Impl>(static_cast<std::size_t>(config.event_history_cap))) {
   impl_->cfg = std::move(config);
   if (impl_->cfg.persistence_enabled && !impl_->cfg.persistence_root.empty()) {
     impl_->persistence = std::make_unique<FilePersistenceStore>();
@@ -688,11 +848,20 @@ Result<ArtifactId> KernelCache::put(ArtifactDescriptor desc, std::vector<std::ui
   if (desc.id == ArtifactId{}) desc.id = derive_artifact_id(bytes, desc.generation);
   if (desc.generation.value == 0) desc.generation = ArtifactGeneration(1);
   auto rec = impl_->make_record(desc, std::move(bytes));
+  std::vector<std::shared_ptr<ArtifactRecord>> dropped;
+  bool room = false;
   {
     std::lock_guard<std::shared_mutex> lk(impl_->mtx_);
     if (impl_->by_id.count(rec->id)) return Result<ArtifactId>(ErrorCode::AlreadyExists, "artifact id already present");
-    impl_->insert_index_locked(rec);
+    room = impl_->make_room_locked(dropped);
+    if (room) {
+      rec->cache_generation = impl_->cache_generation;
+      impl_->insert_index_locked(rec);
+      impl_->reserve_generation_locked(rec->generation);
+    }
   }
+  impl_->drop_records(dropped);
+  if (!room) return Result<ArtifactId>(ErrorCode::ResidencyExceeded, "max_artifacts reached and every artifact is leased or pinned");
   return rec->id;
 }
 
@@ -704,16 +873,22 @@ Result<ValidationDescriptor> KernelCache::validate(const KernelLookupRequest& re
     if (it == impl_->by_id.end()) return Result<ValidationDescriptor>(ErrorCode::NotFound, "artifact not found");
     rec = it->second;
   }
-  auto ld = impl_->find_backend(rec->key);
+  return impl_->validate_record(rec, request.device);
+}
+
+Result<ValidationDescriptor> KernelCache::Impl::validate_record(const std::shared_ptr<ArtifactRecord>& rec,
+                                                                const DeviceDescriptor& device) {
+  auto ld = find_backend(rec->key);
   if (!ld || !ld->validator) return Result<ValidationDescriptor>(ErrorCode::NotSupported, "no validator for backend");
   // Validate a copy of the bytes outside the master lock: eviction may free the
   // record's own vector meanwhile. Bytes evicted to persistent storage reload.
-  auto bytes = impl_->ensure_bytes(rec);
+  auto bytes = ensure_bytes(rec);
   if (!bytes) return Result<ValidationDescriptor>(bytes.error().code(), bytes.error().message());
-  auto res = ld->validator->validate(rec->key, bytes.value(), request.device);
+  auto res = ld->validator->validate(rec->key, bytes.value(), device);
   LoadedModuleHandle retired_module;
+  bool stored = false;
   {
-    std::lock_guard<std::shared_mutex> lk(impl_->mtx_);
+    std::lock_guard<std::shared_mutex> lk(mtx_);
     if (res) {
       rec->validated = res.value().all_passed();
       rec->desc.validation = res.value();
@@ -727,9 +902,12 @@ Result<ValidationDescriptor> KernelCache::validate(const KernelLookupRequest& re
       rec->corrupt_ = true;
       if (can_transition(rec->state, ArtifactState::Corrupt)) rec->state = ArtifactState::Corrupt;
       if (rec->lease_count == 0) retired_module = take_device_state(*rec);
+      stored = rec->persistent;
+      rec->persistent = false;
     }
   }
   if (retired_module && ld->loader) (void)ld->loader->unload(retired_module);
+  if (stored && persistence_open && persistence) (void)persistence->remove(rec->id);
   return res;
 }
 
@@ -814,12 +992,19 @@ void KernelCache::reset_stats() {
 Result<std::size_t> KernelCache::recover(std::vector<std::string>* rejected, std::vector<std::string>* orphans) {
   return impl_->recover_impl(rejected, orphans);
 }
-CacheGeneration KernelCache::current_cache_generation() const noexcept { return impl_->cache_generation; }
+CacheGeneration KernelCache::current_cache_generation() const noexcept {
+  std::shared_lock<std::shared_mutex> lk(impl_->mtx_);
+  return impl_->cache_generation;
+}
 Result<CacheGeneration> KernelCache::roll_cache_generation() {
   std::lock_guard<std::shared_mutex> lk(impl_->mtx_);
+  std::lock_guard<std::mutex> blk(impl_->build_mtx_);
   ++impl_->cache_generation.value;
   // A new cache generation does not invalidate artifacts, but generation
-  // authority for new operations moves forward.
+  // authority for new operations moves forward: only a policy without
+  // require_current_generation still finds the older ones, and nobody joins a
+  // build that started before.
+  impl_->in_flight.clear();
   return impl_->cache_generation;
 }
 

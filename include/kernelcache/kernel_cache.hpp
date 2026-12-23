@@ -116,7 +116,7 @@ class KernelCache {
   Result<CacheGeneration> roll_cache_generation();
 
  private:
-  std::unique_ptr<Impl> impl_;
+  std::shared_ptr<Impl> impl_;   // shared with the leases, which may outlive the cache object
 };
 
 }  // namespace kernelcache

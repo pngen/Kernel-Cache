@@ -134,6 +134,10 @@ int main() {
   // Build a fresh artifact in a new cache sharing the same root.
   lease.value().release();
   lease2.value().release();
+  // The invalidated artifact is gone from the store as well: build it again.
+  auto rebuilt = cache.build(req);
+  CHECK_TRUE(rebuilt.ok());
+  CHECK_TRUE(!(rebuilt.value().id == aid));
   KernelCache cache2(cfg);
   cache2.use_builtin_backends();
   auto recovered = cache2.recover();
@@ -142,6 +146,7 @@ int main() {
   // lookup the recovered artifact (must be a persisted hit).
   auto hitp = cache2.lookup(req);
   CHECK_TRUE(hitp.value().outcome == LookupOutcome::PersistedHit);
+  CHECK_TRUE(*hitp.value().artifact == rebuilt.value().id);
 
   // 6) Single-flight: many threads request the same missing key; exactly one build.
   std::string root2 = g_tmp_root();

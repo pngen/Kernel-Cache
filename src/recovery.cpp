@@ -15,11 +15,13 @@ Result<std::size_t> KernelCache::Impl::recover_impl(std::vector<std::string>* re
   if (!orphans) orphans = &local_orphans;
   auto res = persistence->recover(rejected, orphans);
   if (!res) return Result<std::size_t>(res.error().code(), res.error().message());
-  std::size_t count = 0;
+  std::size_t count = 0, left_out = 0;
   {
     std::lock_guard<std::shared_mutex> lk(mtx_);
     for (auto& sa : res.value()) {
+      reserve_generation_locked(sa.generation);
       if (by_id.count(sa.id)) { continue; }
+      if (by_id.size() >= cfg.max_artifacts) { ++left_out; continue; }
       ArtifactDescriptor desc;
       desc.id = sa.id;
       desc.generation = sa.generation;
@@ -41,6 +43,7 @@ Result<std::size_t> KernelCache::Impl::recover_impl(std::vector<std::string>* re
       rec->tier = ResidencyTier::PersistentStorage;
       rec->state = ArtifactState::Persisted;
       rec->validated = true;
+      rec->cache_generation = cache_generation;
       rec->tenant = sa.namespace_;
       rec->operation = sa.key.operation;
       rec->arch = sa.key.arch;
@@ -49,7 +52,8 @@ Result<std::size_t> KernelCache::Impl::recover_impl(std::vector<std::string>* re
       bump([&](Stats& s){ ++s.persistent_reloads; });
     }
   }
-  record_event("recover", "restored=" + std::to_string(count) + " rejected=" + std::to_string(rejected->size()));
+  record_event("recover", "restored=" + std::to_string(count) + " rejected=" + std::to_string(rejected->size()) +
+                          " over_max_artifacts=" + std::to_string(left_out));
   return count;
 }
 

@@ -20,6 +20,8 @@
 #include <memory>
 #include <random>
 #include <algorithm>
+#include <mutex>
+#include <shared_mutex>
 #ifdef _WIN32
 #include <windows.h>
 #endif
@@ -68,15 +70,16 @@ const CudaDriver& driver() {
     dd.cuDeviceGetCount = (decltype(dd.cuDeviceGetCount))get("cuDeviceGetCount");
     dd.cuModuleLoadDataEx = (decltype(dd.cuModuleLoadDataEx))get("cuModuleLoadDataEx");
     dd.cuModuleGetFunction = (decltype(dd.cuModuleGetFunction))get("cuModuleGetFunction");
-    dd.cuMemAlloc = (decltype(dd.cuMemAlloc))get("cuMemAlloc");
-    dd.cuMemFree = (decltype(dd.cuMemFree))get("cuMemFree");
-    dd.cuMemcpyHtoD = (decltype(dd.cuMemcpyHtoD))get("cuMemcpyHtoD");
-    dd.cuMemcpyDtoH = (decltype(dd.cuMemcpyDtoH))get("cuMemcpyDtoH");
+    // The names without a suffix are the 32-bit interface of the driver.
+    dd.cuMemAlloc = (decltype(dd.cuMemAlloc))get("cuMemAlloc_v2");
+    dd.cuMemFree = (decltype(dd.cuMemFree))get("cuMemFree_v2");
+    dd.cuMemcpyHtoD = (decltype(dd.cuMemcpyHtoD))get("cuMemcpyHtoD_v2");
+    dd.cuMemcpyDtoH = (decltype(dd.cuMemcpyDtoH))get("cuMemcpyDtoH_v2");
     dd.cuLaunchKernel = (decltype(dd.cuLaunchKernel))get("cuLaunchKernel");
     dd.cuCtxSynchronize = (decltype(dd.cuCtxSynchronize))get("cuCtxSynchronize");
     dd.cuModuleUnload = (decltype(dd.cuModuleUnload))get("cuModuleUnload");
     dd.cuDeviceGet = (decltype(dd.cuDeviceGet))get("cuDeviceGet");
-    dd.cuCtxCreate = (decltype(dd.cuCtxCreate))get("cuCtxCreate");
+    dd.cuCtxCreate = (decltype(dd.cuCtxCreate))get("cuCtxCreate_v2");
     dd.cuCtxSetCurrent = (decltype(dd.cuCtxSetCurrent))get("cuCtxSetCurrent");
     dd.ok = dd.cuInit && dd.cuModuleLoadDataEx && dd.cuModuleGetFunction && dd.cuMemAlloc && dd.cuLaunchKernel;
 #endif
@@ -193,6 +196,7 @@ struct CudaModule {
   std::vector<std::uint8_t> cubin;
   std::uint32_t block_x = 256;
   std::string kernel_name;
+  std::shared_mutex use;   // held shared while a kernel runs, alone while the module is unloaded
 };
 
 std::uint64_t key_n(const KernelCompatibilityKey& key) {
@@ -302,8 +306,9 @@ class CudaValidator : public KernelValidator {
     void* params[] = { &dout, &da, &db, &ni };
     r = d.cuLaunchKernel(fn, grid, 1, 1, block, 1, 1, 0, nullptr, params, nullptr);
     if (r != 0) { d.cuMemFree(da); d.cuMemFree(db); d.cuMemFree(dout); d.cuModuleUnload(mod); vd.backend_reason = "launch: " + cu_str_result(r, "cuLaunchKernel"); return vd; }
-    d.cuCtxSynchronize();
-    d.cuMemcpyDtoH(out.data(), dout, byten);
+    r = d.cuCtxSynchronize();
+    if (r == 0) r = d.cuMemcpyDtoH(out.data(), dout, byten);
+    if (r != 0) { d.cuMemFree(da); d.cuMemFree(db); d.cuMemFree(dout); d.cuModuleUnload(mod); vd.backend_reason = "run: " + cu_str_result(r, "cuCtxSynchronize"); return vd; }
     bool match = true; for (std::uint64_t i = 0; i < n; ++i) if (std::fabs(out[i] - ref[i]) > 1e-3f) { match = false; break; }
     vd.execution_smoke = true;
     vd.reference_compare = match;
@@ -340,12 +345,14 @@ class CudaLoader : public KernelLoader {
   Result<void> unload(LoadedModuleHandle handle) override {
     if (!handle) return Result<void>();
     auto m = std::static_pointer_cast<CudaModule>(handle);
-    if (m->module) { const CudaDriver& d = driver(); d.cuModuleUnload(m->module); m->module = nullptr; m->func = nullptr; }
+    std::lock_guard<std::shared_mutex> lk(m->use);
+    if (m->module) { const CudaDriver& d = driver(); bind_context(); d.cuModuleUnload(m->module); m->module = nullptr; m->func = nullptr; }
     return Result<void>();
   }
   Result<void> execute(LoadedModuleHandle handle, void* args, std::size_t arg_bytes) override {
     if (!handle) return Result<void>(ErrorCode::InvalidArgument, "null handle");
     auto m = std::static_pointer_cast<CudaModule>(handle);
+    std::shared_lock<std::shared_mutex> lk(m->use);
     if (!m->module || !m->func) return Result<void>(ErrorCode::InvalidArgument, "module not loaded");
     const CudaDriver& d = driver();
     if (arg_bytes < 4 * sizeof(void*)) return Result<void>(ErrorCode::InvalidArgument, "args blob too small");
@@ -361,16 +368,20 @@ class CudaLoader : public KernelLoader {
     CudaDriver::CUresult r = d.cuMemAlloc(&da, byten); if (r != 0) return Result<void>(ErrorCode::LoadFailed, "alloc a");
     r = d.cuMemAlloc(&db, byten); if (r != 0) { d.cuMemFree(da); return Result<void>(ErrorCode::LoadFailed, "alloc b"); }
     r = d.cuMemAlloc(&dout, byten); if (r != 0) { d.cuMemFree(da); d.cuMemFree(db); return Result<void>(ErrorCode::LoadFailed, "alloc out"); }
-    d.cuMemcpyHtoD(da, a, byten); d.cuMemcpyHtoD(db, b, byten);
+    auto done = [&](CudaDriver::CUresult rc, const char* sym) {
+      d.cuMemFree(da); d.cuMemFree(db); d.cuMemFree(dout);
+      return rc == 0 ? Result<void>() : Result<void>(ErrorCode::LoadFailed, cu_str_result(rc, sym));
+    };
+    if (r = d.cuMemcpyHtoD(da, a, byten); r != 0) return done(r, "cuMemcpyHtoD");
+    if (r = d.cuMemcpyHtoD(db, b, byten); r != 0) return done(r, "cuMemcpyHtoD");
     std::uint32_t block = m->block_x; std::uint32_t grid = static_cast<std::uint32_t>((n + block - 1) / block);
     int ni2 = static_cast<int>(n);
     void* params[] = { &dout, &da, &db, &ni2 };
     r = d.cuLaunchKernel(m->func, grid, 1, 1, block, 1, 1, 0, nullptr, params, nullptr);
-    if (r != 0) { d.cuMemFree(da); d.cuMemFree(db); d.cuMemFree(dout); return Result<void>(ErrorCode::LoadFailed, "launch: " + cu_str_result(r, "cuLaunchKernel")); }
-    d.cuCtxSynchronize();
-    d.cuMemcpyDtoH(out, dout, byten);
-    d.cuMemFree(da); d.cuMemFree(db); d.cuMemFree(dout);
-    return Result<void>();
+    if (r != 0) return done(r, "cuLaunchKernel");
+    // A kernel that faults reports it here, not at the launch.
+    if (r = d.cuCtxSynchronize(); r != 0) return done(r, "cuCtxSynchronize");
+    return done(d.cuMemcpyDtoH(out, dout, byten), "cuMemcpyDtoH");
   }
   std::pair<std::uint64_t, bool> resident_footprint(const LoadedModuleHandle& handle) const override {
     if (!handle) return {0, true};

@@ -22,6 +22,7 @@ typedef SOCKET kc_socket_t;
 #include <netinet/in.h>
 #include <unistd.h>
 #include <arpa/inet.h>
+#include <sys/time.h>
 typedef int kc_socket_t;
 #define KC_INVALID_SOCKET (-1)
 static const int closesocket = ::close;
@@ -46,8 +47,10 @@ struct TcpListener {
 #ifdef _WIN32
     fd = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (fd == KC_INVALID_SOCKET) return false;
-    BOOL yes = TRUE; setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, (char*)&yes, sizeof(yes));
-    sockaddr_in addr{}; addr.sin_family = AF_INET; addr.sin_addr.s_addr = htonl(INADDR_ANY); addr.sin_port = htons(port);
+    // SO_REUSEADDR would let a second coordinator take over the port on Windows.
+    BOOL yes = TRUE; setsockopt(fd, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (char*)&yes, sizeof(yes));
+    // The protocol has no authentication: it is served on this machine only.
+    sockaddr_in addr{}; addr.sin_family = AF_INET; addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK); addr.sin_port = htons(port);
     if (::bind(fd, (sockaddr*)&addr, sizeof(addr)) == SOCKET_ERROR) { closesocket(fd); fd = KC_INVALID_SOCKET; return false; }
     if (::listen(fd, 16) == SOCKET_ERROR) { closesocket(fd); fd = KC_INVALID_SOCKET; return false; }
     return true;
@@ -55,7 +58,7 @@ struct TcpListener {
     fd = ::socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return false;
     int yes = 1; setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
-    sockaddr_in addr{}; addr.sin_family = AF_INET; addr.sin_addr.s_addr = htonl(INADDR_ANY); addr.sin_port = htons(port);
+    sockaddr_in addr{}; addr.sin_family = AF_INET; addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK); addr.sin_port = htons(port);
     if (::bind(fd, (sockaddr*)&addr, sizeof(addr)) < 0) { ::close(fd); fd = -1; return false; }
     if (::listen(fd, 16) < 0) { ::close(fd); fd = -1; return false; }
     return true;
@@ -91,6 +94,17 @@ struct TcpConnection {
 #endif
   }
   bool close() { if (fd != KC_INVALID_SOCKET) { closesocket(fd); fd = KC_INVALID_SOCKET; return true; } return false; }
+
+  // The longest wait for the peer in one send or receive.
+  void set_timeout_ms(std::uint32_t ms) {
+#ifdef _WIN32
+    DWORD t = ms;
+#else
+    timeval t{}; t.tv_sec = ms / 1000; t.tv_usec = static_cast<int>(ms % 1000) * 1000;
+#endif
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&t), sizeof(t));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&t), sizeof(t));
+  }
 
   // Read exactly n bytes.
   bool read_exact(void* buf, std::size_t n) {

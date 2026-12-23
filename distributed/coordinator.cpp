@@ -31,7 +31,21 @@ static std::atomic<std::uint64_t> g_gen{1};
 static KernelCache* g_cache = nullptr;
 static std::mutex g_state_mtx;         // guards g_pending and g_built (shared by all connection threads)
 static std::set<std::string> g_pending;   // canonical keys that missed and are awaiting a build
-static std::unordered_map<std::string, std::pair<ArtifactId, ArtifactGeneration>> g_built;   // keys the coordinator has built
+// What the workers have built. The artifact lives in the memory of the worker
+// that built it, so its entry goes when that worker (boot) goes.
+struct BuiltEntry { ArtifactId id; ArtifactGeneration gen; WorkerBootId boot; };
+static std::unordered_map<std::string, BuiltEntry> g_built;
+
+// A worker that does not answer for this long is dropped; it would hold up every
+// build, registration and epoch roll.
+static constexpr std::uint32_t kWorkerTimeoutMs = 60000;
+
+static void forget_builds_of(const WorkerBootId& boot) {
+  std::lock_guard<std::mutex> lk(g_state_mtx);
+  for (auto it = g_built.begin(); it != g_built.end();) {
+    if (it->second.boot.value == boot.value) it = g_built.erase(it); else ++it;
+  }
+}
 
 // Forget a worker whose stream failed: close it so it is no longer dispatched
 // to or reported as registered. Caller holds g_wmtx.
@@ -39,14 +53,15 @@ static void drop_worker_locked(kc_socket_t fd) {
   for (auto it = g_workers.begin(); it != g_workers.end(); ++it) {
     if (it->fd == fd) {
       dist::TcpConnection c; c.fd = fd; c.close();
+      forget_builds_of(it->boot);
       g_workers.erase(it);
       return;
     }
   }
 }
 
-static bool dispatch_build(const std::vector<std::uint8_t>& keycan, const std::string& src,
-                           const std::string& ns, const std::string& arch, const DistAuthority& auth,
+static bool dispatch_build(const std::string& kh, const std::vector<std::uint8_t>& keycan, const std::string& src,
+                           const std::string& ns, const std::string& arch, DistAuthority auth,
                            RequestId rid, ArtifactId& oid, ArtifactGeneration& ogen,
                            std::uint32_t& errc, std::string& errm) {
   std::lock_guard<std::mutex> dlk(g_dispatch_mtx);
@@ -62,16 +77,25 @@ static bool dispatch_build(const std::vector<std::uint8_t>& keycan, const std::s
   }
   if (w.fd == KC_INVALID_SOCKET) { errc = static_cast<std::uint32_t>(ErrorCode::NotSupported); errm = "no worker"; return false; }
   dist::TcpConnection c; c.fd = w.fd;
+  // A client that names no worker leaves the choice to the coordinator. One that
+  // names a worker which is gone is refused by the worker as stale.
+  if (auth.boot.value == WorkerBootId{}.value) { auth.worker = w.id; auth.boot = w.boot; }
   auto req = encode_build_request(auth, rid, keycan, src, ns, arch);
   std::uint16_t t; std::vector<std::uint8_t> pl;
+  RequestId rr;
+  // Without a well-formed answer to this very request the stream is out of step.
   if (!c.write_frame(static_cast<std::uint16_t>(DistMsgType::BuildReq), req) ||
-      !c.read_frame(t, pl) || t != static_cast<std::uint16_t>(DistMsgType::BuildResp)) {
+      !c.read_frame(t, pl) || t != static_cast<std::uint16_t>(DistMsgType::BuildResp) ||
+      !decode_build_response(pl, rr, oid, ogen, errc, errm).ok() || !(rr == rid)) {
     std::lock_guard<std::mutex> lk(g_wmtx);
     drop_worker_locked(w.fd);
     return false;
   }
-  RequestId rr; decode_build_response(pl, rr, oid, ogen, errc, errm);
-  return errc == 0;
+  if (errc != 0) return false;
+  // Still under g_dispatch_mtx: the worker cannot be replaced before this is noted.
+  std::lock_guard<std::mutex> slk(g_state_mtx);
+  g_built[kh] = {oid, ogen, w.boot};
+  return true;
 }
 
 // Serve one client connection: process its frames until it closes.
@@ -93,6 +117,7 @@ static void serve_client(dist::TcpConnection conn, std::uint16_t first_type, std
             dist::TcpConnection wc; wc.fd = it->fd;
             if (it->fd != KC_INVALID_SOCKET && wc.write_frame(static_cast<std::uint16_t>(DistMsgType::RollEpoch), rf)) { ++it; continue; }
             wc.close();
+            forget_builds_of(it->boot);
             it = g_workers.erase(it);
           }
         }
@@ -119,7 +144,7 @@ static void serve_client(dist::TcpConnection conn, std::uint16_t first_type, std
             // (erase) under the lock lets exactly one connection dispatch it.
             std::lock_guard<std::mutex> slk(g_state_mtx);
             auto bit = g_built.find(kh);
-            if (bit != g_built.end()) { id = bit->second.first; gen = bit->second.second; built = true; }
+            if (bit != g_built.end()) { id = bit->second.id; gen = bit->second.gen; built = true; }
             else if (!cache_hit) {
               if (g_pending.erase(kh)) claimed = true;
               else g_pending.insert(kh);
@@ -130,11 +155,9 @@ static void serve_client(dist::TcpConnection conn, std::uint16_t first_type, std
           else if (claimed) {
             DistAuthority wa = *auth;
             ArtifactId bid; ArtifactGeneration bgen; std::uint32_t berr = 0; std::string bemsg;
-            bool ok = dispatch_build(keycan, std::string(), ns, k.value().arch, wa, rid, bid, bgen, berr, bemsg);
+            bool ok = dispatch_build(kh, keycan, std::string(), ns, k.value().arch, wa, rid, bid, bgen, berr, bemsg);
             if (ok) {
               id = bid; gen = bgen; outcome = 0x00; compat = 1;
-              std::lock_guard<std::mutex> slk(g_state_mtx);
-              g_built[kh] = {bid, bgen};
             } else { outcome = 0x0F; }
           } else { outcome = 0x0B; }
         }
@@ -167,6 +190,7 @@ static void handle_conn(kc_socket_t sock) {
     // RegisterAck, and the acked epoch is still current when the slot appears.
     std::lock_guard<std::mutex> dlk(g_dispatch_mtx);
     dist::TcpConnection ackconn; ackconn.fd = sock;
+    ackconn.set_timeout_ms(kWorkerTimeoutMs);
     auto ack = encode_register_ack(CoordinatorEpoch(g_epoch.load()), wid, 1);
     if (!ackconn.write_frame(static_cast<std::uint16_t>(DistMsgType::RegisterAck_C), ack)) { conn.close(); return; }
     {
@@ -174,7 +198,7 @@ static void handle_conn(kc_socket_t sock) {
       // A restarted worker (same WorkerId, new boot) replaces its old
       // registration instead of leaving the dead socket registered.
       for (auto it = g_workers.begin(); it != g_workers.end();) {
-        if (it->id == wid) { dist::TcpConnection old; old.fd = it->fd; old.close(); it = g_workers.erase(it); }
+        if (it->id == wid) { dist::TcpConnection old; old.fd = it->fd; old.close(); forget_builds_of(it->boot); it = g_workers.erase(it); }
         else ++it;
       }
       g_workers.push_back({sock, wid, boot});
@@ -192,6 +216,7 @@ int main(int argc, char** argv) {
   KernelCacheConfig cfg; cfg.persistence_root = argv[2]; cfg.persistence_enabled = true;
   KernelCache cache(cfg); cache.use_builtin_backends();
   g_cache = &cache;
+  if (auto r = cache.recover(); !r) std::fprintf(stderr, "coord: recovery failed: %s\n", r.error().message().c_str());
   dist::TcpListener listen;
   if (!listen.listen(port)) { std::fprintf(stderr, "coord: bind failed\n"); return 3; }
   std::fprintf(stderr, "coord: listening port=%u\n", port);

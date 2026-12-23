@@ -83,6 +83,13 @@ KernelCompatibilityDecision evaluate_compatibility(const KernelCompatibilityKey&
     return d;
   }
 
+  // Another operation is another kernel, whatever else agrees.
+  if (c->operation != r->operation) {
+    d.reason = CompatibilityReason::IncompatibleKernelABI;
+    d.notes.push_back("operation differs: candidate=" + c->operation + " request=" + r->operation);
+    return d;
+  }
+
   // Architecture.
   if (c->vendor != DeviceVendor::Unknown && r->vendor != DeviceVendor::Unknown &&
       c->vendor != r->vendor) {
@@ -176,15 +183,15 @@ KernelCompatibilityDecision evaluate_compatibility(const KernelCompatibilityKey&
     return d;
   }
 
-  // Shape.
+  // Shape. The candidate has to be the dynamic one: a kernel specialized to one
+  // shape does not serve another because the request calls its own shape symbolic.
+  bool dynamic_shape = false;
   if (!shapes_match(c->shape, r->shape)) {
-    bool symbolic_ok = !r->symbolic_shape_constraints.empty();
-    if (policy.allow_dynamic_shape_constraints && symbolic_ok) {
-      d.reason = CompatibilityReason::CompatibleWithDynamicShapeConstraint;
-      d.compatible = true;
-      d.notes.push_back("shape differs but request declares symbolic constraints");
-      return d;
-    }
+    dynamic_shape = policy.allow_dynamic_shape_constraints && c->shape.size() == r->shape.size() &&
+                    !c->symbolic_shape_constraints.empty() &&
+                    c->symbolic_shape_constraints == r->symbolic_shape_constraints;
+  }
+  if (!dynamic_shape && !shapes_match(c->shape, r->shape)) {
     d.reason = CompatibilityReason::IncompatibleShape;
     d.notes.push_back("tensor shape differs and no symbolic constraint permits reuse");
     return d;
@@ -215,6 +222,33 @@ KernelCompatibilityDecision evaluate_compatibility(const KernelCompatibilityKey&
       c->quantization_kind != r->quantization_kind) {
     d.reason = CompatibilityReason::IncompatibleQuantization;
     d.notes.push_back("quantization kind differs");
+    return d;
+  }
+  if (c->quantization_bits != r->quantization_bits || c->quantization_symmetric != r->quantization_symmetric) {
+    d.reason = CompatibilityReason::IncompatibleQuantization;
+    d.notes.push_back("quantization parameters differ");
+    return d;
+  }
+
+  // Code of another revision, format or launch contract computes something else
+  // or cannot be launched the way the request asks for.
+  if (c->model_revision != r->model_revision || c->operator_revision != r->operator_revision) {
+    d.reason = CompatibilityReason::IncompatibleSpecialization;
+    d.notes.push_back("model or operator revision differs");
+    return d;
+  }
+  if (c->artifact_format != r->artifact_format || c->launch_abi != r->launch_abi ||
+      c->block_x != r->block_x || c->block_y != r->block_y || c->block_z != r->block_z ||
+      c->shared_mem_bytes != r->shared_mem_bytes) {
+    d.reason = CompatibilityReason::IncompatibleKernelABI;
+    d.notes.push_back("artifact format or launch contract differs");
+    return d;
+  }
+
+  if (dynamic_shape) {
+    d.reason = CompatibilityReason::CompatibleWithDynamicShapeConstraint;
+    d.compatible = true;
+    d.notes.push_back("shape differs within the symbolic constraints of the candidate");
     return d;
   }
 

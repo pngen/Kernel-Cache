@@ -1,3 +1,4 @@
+#define _CRT_SECURE_NO_WARNINGS
 #include "kernelcache/persistence.hpp"
 
 #include <fstream>
@@ -8,6 +9,12 @@
 #include <ctime>
 #include <cstring>
 #include <cctype>
+#include <cstdio>
+#ifdef _WIN32
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
 
 #include "kernelcache/sha256.hpp"
 #include "kernelcache/canonical.hpp"
@@ -45,10 +52,23 @@ std::string read_file(const fs::path& p, std::uint64_t* len_out) {
   if (len_out) *len_out = static_cast<std::uint64_t>(ss.str().size());
   return ss.str();
 }
-bool write_file(const fs::path& p, const std::string& data) {
-  std::ofstream f(p, std::ios::binary | std::ios::trunc); if (!f) return false;
-  f.write(data.data(), static_cast<std::streamsize>(data.size())); f.flush(); return f.good();
+// Writes the whole file and hands it to the disk before anything is renamed over it.
+bool write_file(const fs::path& p, const void* data, std::size_t size) {
+#ifdef _WIN32
+  std::FILE* f = _wfopen(p.c_str(), L"wbN");
+#else
+  std::FILE* f = std::fopen(p.c_str(), "wb");
+#endif
+  if (!f) return false;
+  bool ok = (size == 0 || std::fwrite(data, 1, size, f) == size) && std::fflush(f) == 0;
+#ifdef _WIN32
+  ok = ok && _commit(_fileno(f)) == 0;
+#else
+  ok = ok && fsync(fileno(f)) == 0;
+#endif
+  return std::fclose(f) == 0 && ok;
 }
+bool write_file(const fs::path& p, const std::string& data) { return write_file(p, data.data(), data.size()); }
 
 std::uint64_t now_ns() {
   auto t = std::chrono::steady_clock::now().time_since_epoch();
@@ -94,6 +114,7 @@ Result<void> FilePersistenceStore::open(const std::string& root) {
 
 Result<void> FilePersistenceStore::put(const StoredArtifact& artifact) {
   if (root_.empty()) return Result<void>(ErrorCode::InvalidArgument, "store not open");
+  std::lock_guard<std::mutex> lk(mtx_);
   fs::path rootp(root_);
   std::string idh = artifact.id.str();
   fs::path meta = rootp / "artifacts" / (idh + ".meta");
@@ -101,20 +122,22 @@ Result<void> FilePersistenceStore::put(const StoredArtifact& artifact) {
   fs::path tmpdir = rootp / "tmp";
   auto token = std::to_string(now_ns()) + "-" + std::to_string(std::rand());
   fs::path btmp = tmpdir / (idh + ".blob.tmp." + token);
-  { std::ofstream f(btmp, std::ios::binary | std::ios::trunc); if (!f) return Result<void>(ErrorCode::IoError, "cannot open blob temp");
-    f.write(reinterpret_cast<const char*>(artifact.bytes.data()), static_cast<std::streamsize>(artifact.bytes.size())); f.flush(); }
-  std::error_code ec;
-  fs::rename(btmp, blob, ec); if (ec) { fs::remove(blob, ec); fs::rename(btmp, blob, ec); }
-  if (ec) return Result<void>(ErrorCode::IoError, "cannot install blob: " + ec.message());
+  std::error_code ec, gone;
+  if (!write_file(btmp, artifact.bytes.data(), artifact.bytes.size())) {
+    fs::remove(btmp, gone);
+    return Result<void>(ErrorCode::IoError, "cannot write blob temp");
+  }
+  // The rename replaces the installed file; it is never deleted first.
+  fs::rename(btmp, blob, ec);
+  if (ec) { fs::remove(btmp, gone); return Result<void>(ErrorCode::IoError, "cannot install blob: " + ec.message()); }
   std::string meta_text = build_meta(artifact);
   if (meta_text.empty()) return Result<void>(ErrorCode::InvalidArtifact, "cannot serialize key");
   std::string meta_sha = sha256_hex_str(meta_text);
   std::string full_meta = meta_text + "meta_sha256=" + meta_sha + "\n";
   fs::path mtmp = tmpdir / (idh + ".meta.tmp." + token);
-  if (!write_file(mtmp, full_meta)) return Result<void>(ErrorCode::IoError, "cannot write meta temp");
-  fs::rename(mtmp, meta, ec); if (ec) { fs::remove(meta, ec); fs::rename(mtmp, meta, ec); }
-  if (ec) return Result<void>(ErrorCode::IoError, "cannot install meta: " + ec.message());
-  fs::remove(btmp, ec);
+  if (!write_file(mtmp, full_meta)) { fs::remove(mtmp, gone); return Result<void>(ErrorCode::IoError, "cannot write meta temp"); }
+  fs::rename(mtmp, meta, ec);
+  if (ec) { fs::remove(mtmp, gone); return Result<void>(ErrorCode::IoError, "cannot install meta: " + ec.message()); }
   return Result<void>();
 }
 
@@ -165,6 +188,7 @@ Result<StoredArtifact> parse_artifact_inner(const std::string& idh, const std::s
 
 Result<StoredArtifact> FilePersistenceStore::get(const ArtifactId& id) {
   if (root_.empty()) return Result<StoredArtifact>(ErrorCode::InvalidArgument, "store not open");
+  std::lock_guard<std::mutex> lk(mtx_);   // an open file cannot be removed or replaced on Windows
   fs::path rootp(root_); std::string idh = id.str();
   fs::path meta = rootp / "artifacts" / (idh + ".meta");
   fs::path blob = rootp / "artifacts" / (idh + ".blob");
@@ -175,8 +199,11 @@ Result<StoredArtifact> FilePersistenceStore::get(const ArtifactId& id) {
 
 Result<void> FilePersistenceStore::remove(const ArtifactId& id) {
   if (root_.empty()) return Result<void>(ErrorCode::InvalidArgument, "store not open");
+  std::lock_guard<std::mutex> lk(mtx_);
   fs::path rootp(root_); std::string idh = id.str(); std::error_code ec;
+  // Recovery goes by the metadata: as long as that is there, the artifact is.
   fs::remove(rootp / "artifacts" / (idh + ".meta"), ec);
+  if (ec) return Result<void>(ErrorCode::IoError, "cannot remove metadata: " + ec.message());
   fs::remove(rootp / "artifacts" / (idh + ".blob"), ec);
   return Result<void>();
 }
@@ -198,6 +225,7 @@ Result<std::vector<ArtifactId>> FilePersistenceStore::list() {
 Result<std::vector<StoredArtifact>> FilePersistenceStore::recover(std::vector<std::string>* rejected, std::vector<std::string>* orphans) {
   std::vector<StoredArtifact> valid;
   if (root_.empty()) return Result<std::vector<StoredArtifact>>(ErrorCode::InvalidArgument, "store not open");
+  std::lock_guard<std::mutex> lk(mtx_);
   fs::path rootp(root_); std::error_code ec;
   fs::path tmpdir = rootp / "tmp";
   if (fs::exists(tmpdir, ec)) {

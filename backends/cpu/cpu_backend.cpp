@@ -134,7 +134,9 @@ class CpuValidator : public KernelValidator {
     op_kernel(k.op, a.data(), b.data(), out_kernel.data(), n);
     ValidationDescriptor vd;
     vd.integrity_hash_checked = !bytes.empty();
-    vd.format_checked = (!bytes.empty() && bytes.size() >= 8);
+    // The artifact is the serialized kernel: other bytes are not this kernel.
+    vd.format_checked = bytes == serialize_kernel(k);
+    if (!vd.format_checked) vd.backend_reason = "bytes are not the kernel of the key";
     vd.arch_checked = true;
     vd.abi_checked = true;
     vd.metadata_consistent = true;
@@ -155,9 +157,10 @@ class CpuLoader : public KernelLoader {
   Result<LoadedModuleHandle> load(const KernelCompatibilityKey& key,
                                   const std::vector<std::uint8_t>& bytes,
                                   const DeviceDescriptor&) override {
-    (void)bytes;
     auto m = std::make_shared<HostModule>();
     m->k = parse_key(key);
+    if (bytes != serialize_kernel(m->k))
+      return Result<LoadedModuleHandle>(ErrorCode::LoadFailed, "bytes are not the kernel of the key");
     return LoadedModuleHandle(std::static_pointer_cast<void>(m));
   }
   Result<void> unload(LoadedModuleHandle handle) override {

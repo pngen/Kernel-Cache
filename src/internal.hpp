@@ -39,6 +39,9 @@ struct BuildFence {
   std::shared_future<Outcome> future;
   std::uint64_t started_ns = 0;
   ArtifactGeneration build_generation;  // the generation this attempt targets
+  CacheGeneration cache_generation;     // cache authority when the attempt started
+  std::string tenant;
+  bool invalidated = false;             // an invalidation covered the key meanwhile (guarded by the master lock)
 };
 
 // Immutable identity + mutable lifecycle/accounting, all guarded by the cache
@@ -76,6 +79,7 @@ struct ArtifactRecord {
   std::uint64_t compile_cost_ns = 0;
   std::uint64_t reload_cost_ns = 0;
   std::uint64_t device_bytes_used = 0;
+  CacheGeneration cache_generation;     // cache authority the artifact was made under
 };
 
 // Structured error wrapper used internally by the coordinator.
@@ -100,6 +104,7 @@ struct CandidateSnapshot {
   std::shared_ptr<ArtifactRecord> rec;
   KernelCompatibilityKey key;
   ArtifactGeneration gen;
+  CacheGeneration cache_gen;
   ArtifactState state;
   ResidencyTier tier;
   bool persistent = false;

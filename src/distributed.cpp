@@ -29,6 +29,7 @@ struct CursorDead {};
 struct Reader {
   const std::uint8_t* p = nullptr; std::size_t n = 0; std::size_t i = 0;
   bool nbytes(std::size_t k) const { return i + k <= n; }
+  void end() const { if (i != n) throw CursorDead{}; }   // a message has no trailing bytes
   std::uint8_t u8() { if (!nbytes(1)) throw CursorDead{}; return p[i++]; }
   std::uint16_t u16() { std::uint16_t v = static_cast<std::uint16_t>(u8()) << 8; v |= u8(); return v; }
   std::uint32_t u32() { std::uint32_t v = 0; for (int k = 3; k >= 0; --k) v = (v << 8) | u8(); return v; }
@@ -130,7 +131,7 @@ Result<DistAuthority> decode_lookup_request(const std::vector<std::uint8_t>& p, 
     std::uint64_t rq0 = r.u64(); std::uint64_t rq1 = r.u64(); a.request = RequestId(rq0, rq1);
     std::uint64_t rd0 = r.u64(); std::uint64_t rd1 = r.u64(); rid = RequestId(rd0, rd1);
     op = r.str(); key_canonical = r.bytes(); namespace_ = r.str();
-    desired_tier = r.u8();
+    desired_tier = r.u8(); r.end();
     return a;
   } catch (const CursorDead&) { return Result<DistAuthority>(ErrorCode::MalformedFrame, "truncated lookup request"); }
 }
@@ -149,9 +150,9 @@ Result<void> decode_lookup_response(const std::vector<std::uint8_t>& p, RequestI
     std::uint64_t rd0 = r.u64(); std::uint64_t rd1 = r.u64(); rid = RequestId(rd0, rd1);
     outcome = r.u8(); compatible = r.u8();
     std::uint64_t id0 = r.u64(); std::uint64_t id1 = r.u64(); id = ArtifactId(id0, id1);
-    gen.value = r.u64();
+    gen.value = r.u64(); r.end();
     return Result<void>();
-  } catch (const CursorDead&) { return Result<void>(ErrorCode::MalformedFrame, "truncated lookup response"); }
+  } catch (const CursorDead&) { return Result<void>(ErrorCode::MalformedFrame, "malformed lookup response"); }
 }
 
 std::vector<std::uint8_t> encode_build_request(const DistAuthority& a, RequestId rid, const std::vector<std::uint8_t>& key_canonical, const std::string& source, const std::string& namespace_, const std::string& arch) {
@@ -175,7 +176,7 @@ Result<DistAuthority> decode_build_request(const std::vector<std::uint8_t>& p, R
     std::uint64_t at0 = r.u64(); std::uint64_t at1 = r.u64(); a.attempt = BuildAttemptId(at0, at1);
     std::uint64_t rq0 = r.u64(); std::uint64_t rq1 = r.u64(); a.request = RequestId(rq0, rq1);
     std::uint64_t rd0 = r.u64(); std::uint64_t rd1 = r.u64(); rid = RequestId(rd0, rd1);
-    key_canonical = r.bytes(); source = r.str(); namespace_ = r.str(); arch = r.str();
+    key_canonical = r.bytes(); source = r.str(); namespace_ = r.str(); arch = r.str(); r.end();
     return a;
   } catch (const CursorDead&) { return Result<DistAuthority>(ErrorCode::MalformedFrame, "truncated build request"); }
 }
@@ -196,7 +197,7 @@ Result<void> decode_build_response(const std::vector<std::uint8_t>& p, RequestId
     std::uint64_t id0 = r.u64(); std::uint64_t id1 = r.u64(); id = ArtifactId(id0, id1);
     gen.value = r.u64();
     error_code = r.u8();
-    error = r.str();
+    error = r.str(); r.end();
     return Result<void>();
   } catch (const CursorDead&) { return Result<void>(ErrorCode::MalformedFrame, "truncated build response"); }
 }
@@ -212,7 +213,7 @@ Result<std::pair<WorkerId, WorkerBootId>> decode_register(const std::vector<std:
     Reader r{p.data(), p.size(), 0};
     WorkerId w(r.u64());
     std::uint64_t b0 = r.u64(); std::uint64_t b1 = r.u64(); WorkerBootId boot{StrongId128(b0, b1)};
-    gen.value = r.u64();
+    gen.value = r.u64(); r.end();
     return std::make_pair(w, boot);
   } catch (const CursorDead&) { return Result<std::pair<WorkerId, WorkerBootId>>(ErrorCode::MalformedFrame, "truncated register"); }
 }
@@ -224,7 +225,7 @@ std::vector<std::uint8_t> encode_register_ack(CoordinatorEpoch epoch, WorkerId w
 Result<void> decode_register_ack(const std::vector<std::uint8_t>& p, CoordinatorEpoch& epoch, WorkerId& w, std::uint8_t& ok) {
   try {
     Reader r{p.data(), p.size(), 0};
-    epoch.value = r.u64(); w.value = r.u64(); ok = r.u8();
+    epoch.value = r.u64(); w.value = r.u64(); ok = r.u8(); r.end();
     return Result<void>();
   } catch (const CursorDead&) { return Result<void>(ErrorCode::MalformedFrame, "truncated register ack"); }
 }
@@ -235,7 +236,7 @@ std::vector<std::uint8_t> encode_roll_epoch(CoordinatorEpoch epoch) {
 Result<void> decode_roll_epoch(const std::vector<std::uint8_t>& p, CoordinatorEpoch& epoch) {
   try {
     Reader r{p.data(), p.size(), 0};
-    epoch.value = r.u64();
+    epoch.value = r.u64(); r.end();
     return Result<void>();
   } catch (const CursorDead&) { return Result<void>(ErrorCode::MalformedFrame, "truncated roll-epoch"); }
 }

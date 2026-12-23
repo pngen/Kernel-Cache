@@ -14,6 +14,12 @@ kc_add_test(kc_cuda cuda.cpp)
 kc_add_test(kc_dist_protocol dist_protocol.cpp)
 kc_add_test(kc_regression regression.cpp)
 
+if(KERNELCACHE_BUILD_CLI)
+  # The command line over real processes.
+  add_executable(kc_cli_test cli_test.cpp)
+  add_test(NAME kc_cli_test COMMAND kc_cli_test $<TARGET_FILE:kc>)
+endif()
+
 if(KERNELCACHE_BUILD_DISTRIBUTED)
   # Coordinator regression scenarios (spawn the coordinator + worker exes).
   add_executable(kc_dist_regression dist_regression.cpp)

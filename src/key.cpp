@@ -227,7 +227,10 @@ Result<KernelCompatibilityKey> KernelCompatibilityKey::from_canonical(
       if (r.i >= r.n) break;
       std::uint8_t tag = r.u8();
       switch (tag) {
-        case 0x01: { (void)r.u8(); break; }  // key-format version
+        case 0x01:  // key-format version
+          if (r.u8() != kKeyFormatVersion)
+            return Result<KernelCompatibilityKey>(ErrorCode::MalformedFrame, "unknown canonical key version");
+          break;
         case 0x02: k.operation = r.str(); break;
         case 0x03: k.artifact_format = r.str(); break;
         case 0x04: k.vendor = static_cast<DeviceVendor>(r.u8()); break;

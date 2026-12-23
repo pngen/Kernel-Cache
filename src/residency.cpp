@@ -5,6 +5,7 @@
 
 #include <chrono>
 #include <algorithm>
+#include <tuple>
 
 namespace kernelcache {
 
@@ -31,6 +32,21 @@ Result<std::vector<std::uint8_t>> KernelCache::Impl::ensure_bytes(const std::sha
       rec->persistent = true;
       return rec->bytes;
     } else {
+      // The stored copy is damaged or gone, and it was the only one: the artifact
+      // is corrupt, so that the next request builds it again.
+      bool lost = false;
+      {
+        std::lock_guard<std::shared_mutex> lk(mtx_);
+        if (!rec->bytes.empty()) return rec->bytes;
+        lost = r.error().code() != ErrorCode::IoError;
+        if (lost) {
+          rec->corrupt_ = true;
+          rec->persistent = false;
+          if (can_transition(rec->state, ArtifactState::Corrupt)) rec->state = ArtifactState::Corrupt;
+          bump([&](Stats& s){ ++s.corruption_count; });
+        }
+      }
+      if (lost) (void)persistence->remove(rec->id);
       return Result<std::vector<std::uint8_t>>(r.error().code(), r.error().message());
     }
   }
@@ -71,6 +87,7 @@ Result<void> KernelCache::Impl::promote_to_tier(const std::shared_ptr<ArtifactRe
         rec->device_bytes_used = fp.first;
         if (can_transition(rec->state, ArtifactState::ResidentDevice)) rec->state = ArtifactState::ResidentDevice;
         rec->tier = ResidencyTier::DeviceResident;
+        rec->last_access_ns = now_ns();
         bump([&](Stats& s){ ++s.active_device_loads; });
         installed = true;
       }
@@ -81,14 +98,14 @@ Result<void> KernelCache::Impl::promote_to_tier(const std::shared_ptr<ArtifactRe
       return Result<void>();
     }
     record_event("promote", "id=" + rec->id.str() + " to device");
-    evict_to_fit(ResidencyTier::DeviceResident);
+    evict_to_fit(ResidencyTier::DeviceResident, rec);
     return Result<void>();
   }
 
   if (desired == ResidencyTier::HostResident) {
     auto bytes = ensure_bytes(rec);
     if (!bytes) return Result<void>(bytes.error().code(), bytes.error().message());
-    std::lock_guard<std::shared_mutex> lk(mtx_);
+    std::unique_lock<std::shared_mutex> lk(mtx_);
     if (rec->invalidated_ || rec->corrupt_ || !kernelcache::is_eligible(rec->state))
       return Result<void>(ErrorCode::StaleArtifact, "artifact became ineligible while loading");
     // A concurrent promotion may already have made it host- or device-resident;
@@ -98,6 +115,9 @@ Result<void> KernelCache::Impl::promote_to_tier(const std::shared_ptr<ArtifactRe
     rec->tier = ResidencyTier::HostResident;
     if (can_transition(rec->state, ArtifactState::ResidentHost)) rec->state = ArtifactState::ResidentHost;
     rec->residency_generation = ResidencyGeneration(rec->residency_generation.value + 1);
+    rec->last_access_ns = now_ns();
+    lk.unlock();
+    evict_to_fit(ResidencyTier::HostResident, rec);
     return Result<void>();
   }
   return Result<void>();
@@ -125,13 +145,15 @@ EvictionScore compute_eviction_score(const ArtifactRecord& rec, std::uint64_t no
   return s;
 }
 
-void KernelCache::Impl::evict_to_fit(ResidencyTier tier) {
+// `keep` was just made resident for a caller who has no lease on it yet: it goes
+// only if the budget does not hold without that.
+void KernelCache::Impl::evict_to_fit(ResidencyTier tier, const std::shared_ptr<ArtifactRecord>& keep) {
   for (;;) {
     std::uint64_t budget = (tier == ResidencyTier::DeviceResident) ? cfg.residency.device_budget_bytes : cfg.residency.host_budget_bytes;
     bool apply = (tier == ResidencyTier::DeviceResident) ? cfg.residency.apply_device_budget : cfg.residency.apply_host_budget;
     if (!apply) return;
     std::uint64_t used = 0;
-    ArtifactId vid; std::shared_ptr<ArtifactRecord> victim; double best_score = -1e300;
+    ArtifactId vid; std::shared_ptr<ArtifactRecord> victim; double best_score = -1e300; bool keep_evictable = false;
     {
       std::lock_guard<std::shared_mutex> lk(mtx_);
       for (auto& [id, rec] : by_id) {
@@ -143,15 +165,23 @@ void KernelCache::Impl::evict_to_fit(ResidencyTier tier) {
         } else {
           if (rec->tier != ResidencyTier::HostResident && rec->tier != ResidencyTier::DeviceResident) continue;
           used += rec->desc.sizes.host_bytes;
+          if (rec->tier != ResidencyTier::HostResident) continue;   // its module is in use on the device
         }
         if (rec->pin_count > 0 || rec->lease_count > 0) continue;
         if (rec->invalidated_ || rec->corrupt_) continue;
         if (!kernelcache::is_eligible(rec->state)) continue;
+        if (rec == keep) { keep_evictable = true; continue; }
+        // Equal scores: the one not used for the longest time, then the lowest id.
         auto s = compute_eviction_score(*rec, now_ns(), cfg.residency);
-        if (s.total > best_score) { best_score = s.total; vid = id; victim = rec; }
+        if (!victim || s.total > best_score ||
+            (s.total == best_score && std::make_tuple(rec->last_access_ns, id.hi(), id.lo()) <
+                                          std::make_tuple(victim->last_access_ns, vid.hi(), vid.lo()))) {
+          best_score = s.total; vid = id; victim = rec;
+        }
       }
-      if (!victim) return;
       if (used <= budget) return;
+      if (!victim && keep_evictable) { victim = keep; vid = keep->id; }
+      if (!victim) return;
     }
     // Stop if the victim could not be evicted (claimed concurrently) rather
     // than selecting it again.
